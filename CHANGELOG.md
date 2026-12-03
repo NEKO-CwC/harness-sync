@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.1.1 — 2026-12-03
+
+- Added `--keep-here` for `--join`: where the two copies differ, the joining computer's goes up
+  instead of being replaced by the folder's.
+- Why: when the second Mac joined, a session on it had edited eleven skill files minutes after
+  the two libraries were aligned. `--join` alone would have put the older aligned copies over
+  those edits (kept only in backups). A joining computer is usually the stale one, so the
+  folder still wins by default.
+- Deleted: nothing. Undo when: `--join` can tell the newer side by itself.
+
 ## 0.1.0 — 2026-12-03
 
 First version: keeps the skill library, the MCP servers of Claude Code and Codex, and the two

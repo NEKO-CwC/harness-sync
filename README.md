@@ -27,7 +27,8 @@ own config and folder.
 python3 scripts/harness_sync.py status          # what sync would do; writes nothing
 python3 scripts/harness_sync.py sync            # pull, merge, push, then links and prompt
 python3 scripts/harness_sync.py sync --prune    # …and carry deletions
-python3 scripts/harness_sync.py sync --join     # first sync of a computer whose folder isn't empty
+python3 scripts/harness_sync.py sync --join     # first sync of another computer: the folder's copy wins
+python3 scripts/harness_sync.py sync --join --keep-here   # …or this computer's copy, when it's newer
 python3 scripts/harness_sync.py link            # links and prompt only; no network
 ```
 

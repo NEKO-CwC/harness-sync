@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 HOME = Path.home()
 HERE = HOME / ".config" / "harness-sync"
 CONFIG = HERE / "config.json"
@@ -435,7 +435,7 @@ class Plan:
         self.notes.append((group, text))
 
 
-def plan_files(plan, lib, base, local, remote, old_conflicts, prune, joining, union):
+def plan_files(plan, lib, base, local, remote, old_conflicts, prune, joining, union, keep_here=False):
     plan.out = dict(remote)
     for rel in sorted(base.keys() | local.keys() | remote.keys()):
         b, mine, theirs = base.get(rel), local.get(rel), remote.get(rel)
@@ -453,8 +453,12 @@ def plan_files(plan, lib, base, local, remote, old_conflicts, prune, joining, un
             if mine is not None:
                 plan.base[rel] = mine
         elif joining and mine is not None and theirs is not None:
-            plan.write[rel], plan.base[rel] = theirs, theirs
-            plan.note("from the folder (joining)", rel)
+            if keep_here:
+                plan.out[rel], plan.base[rel] = mine, mine
+                plan.note("to the folder (joining, this computer's copy)", rel)
+            else:
+                plan.write[rel], plan.base[rel] = theirs, theirs
+                plan.note("from the folder (joining)", rel)
         elif mine == b:  # changed in the folder only
             if theirs is None:
                 if prune:
@@ -669,7 +673,7 @@ def show(plan, mode, backup_dir):
               "as <file>.conflict. Merge by hand, delete the .conflict file, then sync again.")
 
 
-def run(mode, prune=False, join=False):
+def run(mode, prune=False, join=False, keep_here=False):
     cfg = load_config()
     lib = cfg["library"]
     skip = set(cfg["skip_skills"])
@@ -699,7 +703,7 @@ def run(mode, prune=False, join=False):
     for rel in odd:
         plan.note("left out: links are not synced", rel)
     plan_files(plan, lib, base, local, remote, (state or {}).get("conflicts") or {}, prune, joining,
-               set(cfg["union_files"]))
+               set(cfg["union_files"]), keep_here)
     actual = read_mcp(cfg)
     plan_mcp(plan, cfg, actual, remote_doc, {} if first else (state.get("mcp") or {}), joining)
 
@@ -710,9 +714,11 @@ def run(mode, prune=False, join=False):
         if mode == "refuse":
             raise Stop("this computer hasn't synced before and the folder already holds a library. "
                        "Read the list above, then run 'sync --join': where they differ, the folder's copy wins "
-                       "and the copy here is kept in backups.")
+                       "and the copy here is kept in backups. If the copies here are the newer ones, "
+                       "'sync --join --keep-here' sends them up instead.")
         if joining:
-            print("This computer hasn't synced before: run 'sync --join' to do the above.")
+            print("This computer hasn't synced before: 'sync --join' does the above "
+                  "('--keep-here' sends this computer's copies up where they differ).")
         return 0
 
     lib.mkdir(parents=True, exist_ok=True)
@@ -756,10 +762,13 @@ def main(argv=None):
         cmd.add_argument("--prune", action="store_true", help="carry deletions too")
         cmd.add_argument("--join", action="store_true",
                          help="first sync on this computer: where they differ, the folder's copy wins")
+        cmd.add_argument("--keep-here", action="store_true",
+                         help="with --join: where they differ, this computer's copy goes up instead")
     sub.add_parser("link", help="only fix links and prompt pointers here; no network")
     args = parser.parse_args(argv)
     try:
-        return run(args.cmd, getattr(args, "prune", False), getattr(args, "join", False))
+        return run(args.cmd, getattr(args, "prune", False), getattr(args, "join", False),
+                   getattr(args, "keep_here", False))
     except Stop as err:
         sys.stdout.flush()
         print(f"harness-sync: {err}", file=sys.stderr)

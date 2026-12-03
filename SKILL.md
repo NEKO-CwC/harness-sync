@@ -2,7 +2,7 @@
 name: harness-sync
 description: Use when the user asks to sync, push or pull their skills, MCP servers or global prompt between their computers through their WebDAV folder. Do not use for providers, settings, hooks or sign-ins (set those by hand on each computer).
 metadata:
-  version: "0.1.0"
+  version: "0.1.1"
   collaboration: "v1"
   owner: "user"
   last_reviewed: "2026-12-03"
@@ -102,8 +102,10 @@ What `sync` does:
    `HARNESS_SYNC_DAV`, `HARNESS_SYNC_USER` and `HARNESS_SYNC_PASSWORD` override the file.
    `mcp_ignore` names servers an agent adds by itself; they are neither read nor written.
 3. Run `status`, then `sync`. The first computer fills the empty folder. On every other one the
-   first `sync` lists the differences and stops; `sync --join` then takes the folder's copy
-   where they differ, keeping the copy here in backups.
+   first `sync` lists the differences and stops. Then `sync --join` takes the folder's copy where
+   they differ, keeping the copy here in backups; if this computer holds the newer edits,
+   `sync --join --keep-here` sends its copies up instead. Either way, files only one side has
+   end up on both.
 
 ## Don't
 
