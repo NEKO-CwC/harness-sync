@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -22,8 +23,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path, PurePosixPath
+from xml.etree import ElementTree
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 HOME = Path.home()
 HERE = HOME / ".config" / "harness-sync"
 CONFIG = HERE / "config.json"
@@ -32,7 +34,10 @@ BASE = HERE / "base.tar.gz"
 BACKUPS = HERE / "backups"
 ARCHIVE = "library.tar.gz"
 MCP_FILE = "mcp.json"
-NEVER = {".DS_Store", ".git", "__pycache__", ".magpie-library"}
+REV = re.compile(r"rev-(\d+)")  # the folder's version: an empty file named rev-<n>, renamed at every push
+HOOK_MATCHER = "startup|resume"
+CHECK_SECONDS = 3  # the first message of a session waits for the check: one listing, never longer
+NEVER ={".DS_Store", ".git", "__pycache__", ".magpie-library"}
 DEFAULTS = {
     "library": "~/.config/harness-sync/skills",
     "agents": {"claude": "~/.claude/skills", "codex": "~/.codex/skills"},
@@ -116,7 +121,7 @@ class _PasswordStaysHome(urllib.request.HTTPRedirectHandler):
 
 
 class Dav:
-    def __init__(self, cfg):
+    def __init__(self, cfg, timeout=60, attempts=3):
         self.root = cfg["dav"]
         self.host = urllib.parse.urlsplit(self.root).netloc
         self.auth = None
@@ -124,6 +129,7 @@ class Dav:
             pair = f"{cfg['user']}:{cfg.get('password', '')}".encode()
             self.auth = "Basic " + base64.b64encode(pair).decode()
         self.opener = urllib.request.build_opener(_PasswordStaysHome)
+        self.timeout, self.attempts = timeout, attempts
 
     def _call(self, method, name, data=None, headers=None):
         req = urllib.request.Request(self.root + urllib.parse.quote(name), data=data, method=method)
@@ -131,16 +137,18 @@ class Dav:
             req.add_header("Authorization", self.auth)
         for key, value in (headers or {}).items():
             req.add_header(key, value)
-        for attempt in range(3):  # a dropped connection is tried again; every request here is safe to repeat
+        for attempt in range(self.attempts):  # a dropped connection is tried again; every request here is safe to repeat
             try:
-                with self.opener.open(req, timeout=60) as resp:
+                with self.opener.open(req, timeout=self.timeout) as resp:
                     return resp.status, resp.read(), resp.headers
             except urllib.error.HTTPError as err:
                 return err.code, b"", err.headers
             except (urllib.error.URLError, socket.timeout, ssl.SSLError, ConnectionError) as err:
                 reason = getattr(err, "reason", err)
-                time.sleep(1 + attempt)
-        raise Stop(f"can't reach the WebDAV server {self.host} (tried 3 times): {reason}")
+                if attempt + 1 < self.attempts:
+                    time.sleep(1 + attempt)
+        tries = f" (tried {self.attempts} times)" if self.attempts > 1 else ""
+        raise Stop(f"can't reach the WebDAV server {self.host}{tries}: {reason}")
 
     def _fail(self, status, what):
         if status == 401:
@@ -172,9 +180,9 @@ class Dav:
         elif status not in (200, 207):
             self._fail(status, "opening the folder")
 
-    def put(self, name, data, etag):
+    def put(self, name, data, etag, check=True):
         # Some servers (OpenList among them) ignore If-Match: look again just before writing.
-        if self.etag(name) != etag:
+        if check and self.etag(name) != etag:
             raise Stop("another computer synced while this one was syncing; run sync again")
         headers = {"Content-Type": "application/octet-stream"}
         if etag:
@@ -185,6 +193,54 @@ class Dav:
         if status not in (200, 201, 204):
             self._fail(status, f"writing {name}")
 
+    def names(self):
+        """The names in the folder; None when there is no folder yet."""
+        status, body, _ = self._call("PROPFIND", "", headers={"Depth": "1"})
+        if status == 404:
+            return None
+        if status not in (200, 207):
+            self._fail(status, "listing the folder")
+        try:
+            hrefs = ElementTree.fromstring(body).iter("{DAV:}href")
+            return {urllib.parse.unquote(urllib.parse.urlsplit(h.text or "").path).rstrip("/").rsplit("/", 1)[-1]
+                    for h in hrefs}
+        except ElementTree.ParseError as err:
+            raise Stop(f"the folder's listing can't be read ({err})")
+
+    def move(self, name, new):
+        headers = {"Destination": self.root + urllib.parse.quote(new), "Overwrite": "F"}
+        status, _, _ = self._call("MOVE", name, headers=headers)
+        return status
+
+    def delete(self, name):
+        status, _, _ = self._call("DELETE", name)
+        if status not in (200, 204, 404):
+            self._fail(status, f"deleting {name}")
+
+
+def folder_rev(names):
+    """The number in the name of the folder's rev-<n> file; None before the first sync that made one."""
+    revs = [int(n[4:]) for n in names or () if REV.fullmatch(n)]
+    return max(revs) if revs else None
+
+
+def bump(dav, rev):
+    """Count the folder's version on by one: rename rev-<n> to rev-<n+1>, or make rev-1.
+    A rename is one step on the server, so the folder never shows two versions or none."""
+    for _ in range(3):
+        if rev is None:
+            dav.put("rev-1", b"", None, check=False)
+            return 1
+        if dav.move(f"rev-{rev}", f"rev-{rev + 1}") in (200, 201, 204):
+            return rev + 1
+        now = folder_rev(dav.names())
+        if now == rev:  # still there, so this server won't rename it: write the new one, then delete the old
+            dav.put(f"rev-{rev + 1}", b"", None, check=False)
+            dav.delete(f"rev-{rev}")
+            return rev + 1
+        rev = now  # another computer counted on meanwhile: go on from where the folder is now
+    raise Stop("the files went up, but the folder's version number kept changing; run sync again")
+
 
 # ---------------------------------------------------------------- the library
 
@@ -192,9 +248,10 @@ def keep(name):
     return name not in NEVER and not name.endswith((".pyc", ".conflict", ".hs-tmp"))
 
 
-def scan(lib, skip):
-    """Every regular file of every skill folder in the library: path -> (bytes, mode)."""
-    files, odd = {}, []
+def walk(lib, skip):
+    """Every regular file of every skill folder in the library as (path in the library, path here),
+    and the links met on the way, which are not synced."""
+    files, odd = [], []
     if not lib.is_dir():
         return files, odd
     for skill in sorted(lib.iterdir()):
@@ -212,8 +269,32 @@ def scan(lib, skip):
                     if keep(name):
                         odd.append(rel)
                 elif keep(name) and path.is_file():
-                    files[rel] = (path.read_bytes(), 0o755 if path.stat().st_mode & 0o111 else 0o644)
+                    files.append((rel, path))
     return files, odd
+
+
+def scan(lib, skip):
+    """Every regular file of every skill folder in the library: path -> (bytes, mode)."""
+    files, odd = walk(lib, skip)
+    return {rel: (path.read_bytes(), 0o755 if path.stat().st_mode & 0o111 else 0o644) for rel, path in files}, odd
+
+
+def local_changes(cfg, state):
+    """Library files changed here since the last sync: those written after it, whose bytes differ
+    from the copy both sides agreed on then. Deletions don't show; they travel only with --prune."""
+    try:
+        since = datetime.datetime.fromisoformat(state["synced"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return []
+    skip = set(cfg["skip_skills"])
+    files, _ = walk(cfg["library"], skip)
+    fresh = [(rel, path) for rel, path in files
+             if path.stat().st_mtime > since and rel not in (state.get("conflicts") or {})]
+    if not fresh:
+        return []
+    base = unpack(BASE.read_bytes() if BASE.exists() else b"", skip, "this computer's last sync")
+    return [rel for rel, path in fresh
+            if base.get(rel) != (path.read_bytes(), 0o755 if path.stat().st_mode & 0o111 else 0o644)]
 
 
 def pack(files):
@@ -647,9 +728,17 @@ def apply_links_and_prompt(cfg, plan, backup_dir, apply, extra=()):
             path.symlink_to(core)
 
 
-def show(plan, mode, backup_dir):
+def version_line(folder, here):
+    folder = f"r{folder}" if folder is not None else "none yet (sync makes rev-1)"
+    here = f"r{here}" if here is not None else "none recorded yet"
+    return f"Version: the folder {folder}; this computer {here}."
+
+
+def show(plan, mode, backup_dir, version=""):
     if not plan.notes:
         print("Nothing to sync: this computer and the folder agree.")
+        if version:
+            print(version)
         return
     order, groups = [], {}
     for group, text in plan.notes:
@@ -671,6 +760,8 @@ def show(plan, mode, backup_dir):
     if plan.conflicts:
         print(f"{len(plan.conflicts)} conflict(s): each file stays as it is here, with the folder's copy beside it "
               "as <file>.conflict. Merge by hand, delete the .conflict file, then sync again.")
+    if version:
+        print(version)
 
 
 def run(mode, prune=False, join=False, keep_here=False):
@@ -686,6 +777,9 @@ def run(mode, prune=False, join=False, keep_here=False):
         return 0
 
     dav = Dav(cfg)
+    # The version before the files: a push landing in between makes this computer look one version
+    # behind, which costs one needless reminder, and never one ahead, which would hide a change.
+    rev = folder_rev(dav.names())
     blob, etag = dav.get(ARCHIVE)
     mcp_blob, mcp_etag = dav.get(MCP_FILE)
     state = load_state()
@@ -710,7 +804,7 @@ def run(mode, prune=False, join=False, keep_here=False):
     new_skills = {PurePosixPath(r).parts[0] for r, v in plan.write.items() if v is not None}
     if mode != "sync":
         apply_links_and_prompt(cfg, plan, backup_dir, apply=False, extra=new_skills)
-        show(plan, "status", backup_dir)
+        show(plan, "status", backup_dir, version_line(rev, (state or {}).get("rev")))
         if mode == "refuse":
             raise Stop("this computer hasn't synced before and the folder already holds a library. "
                        "Read the list above, then run 'sync --join': where they differ, the folder's copy wins "
@@ -727,12 +821,15 @@ def run(mode, prune=False, join=False, keep_here=False):
     for rel, value in sorted(plan.beside.items()):
         put_here(lib, rel + ".conflict", value, backup_dir)
     new_doc = plan.mcp_doc
-    if plan.out != remote or new_doc != remote_doc:
+    pushing = plan.out != remote or new_doc != remote_doc
+    if pushing or rev is None:
         dav.ensure_folder()
     if plan.out != remote:
         dav.put(ARCHIVE, pack(plan.out), etag)
     if new_doc != remote_doc:
         dav.put(MCP_FILE, mcp_bytes(new_doc), mcp_etag)
+    if pushing or rev is None:  # the files first, the version last
+        rev = bump(dav, rev)
     if plan.mcp_old:
         private_write(backup_dir / "mcp-replaced.json", mcp_bytes(plan.mcp_old))
     for agent, name, definition in plan.mcp_todo:
@@ -745,10 +842,149 @@ def run(mode, prune=False, join=False, keep_here=False):
         "version": 1,
         "synced": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "computer": socket.gethostname(),
+        "rev": rev,
         "mcp": plan.mcp_base,
         "conflicts": plan.conflicts,
     }, indent=1, ensure_ascii=False).encode())
-    show(plan, mode, backup_dir)
+    show(plan, mode, backup_dir, version_line(rev, rev))
+    return 0
+
+
+# ---------------------------------------------------------------- the reminder at session start
+
+def check():
+    """SessionStart hook: tell the user, not the model, when this computer and the folder differ.
+    One listing of the folder, two seconds at most; it prints nothing when they agree and never
+    stops a session, whatever goes wrong."""
+    if not CONFIG.exists():
+        return 0
+    said, due = [], False  # due: a sync would settle what was said
+    try:
+        cfg = load_config()
+        state = load_state()
+        if state is None:
+            said.append("this computer hasn't synced yet: run status, then sync --join.")
+        else:
+            here = state.get("rev")
+            try:
+                folder = folder_rev(Dav(cfg, timeout=CHECK_SECONDS, attempts=1).names())
+            except Stop as err:
+                said.append(f"the version wasn't checked ({err}).")
+            else:
+                due = folder is None or here != folder
+                if folder is None:
+                    said.append("the folder has no version number yet.")
+                elif here is None:
+                    said.append(f"the folder is at r{folder}; this computer last synced before version numbers.")
+                elif here != folder:
+                    said.append(f"the folder is at r{folder}, this computer at r{here}.")
+            changed = local_changes(cfg, state)
+            if changed:
+                due = True
+                more = ", …" if len(changed) > 3 else ""
+                said.append(f"{plural(len(changed), 'file')} changed here since the last sync "
+                            f"({', '.join(changed[:3])}{more}).")
+            conflicts = sorted(state.get("conflicts") or {})
+            if conflicts:
+                due = True
+                said.append(f"{plural(len(conflicts), 'conflict')} still open ({', '.join(conflicts[:3])}): "
+                            "merge by hand and delete the .conflict file.")
+    except Stop as err:
+        said.append(f"{err}.")
+    except Exception as err:  # a reminder must never break a session
+        said.append(f"the check failed ({type(err).__name__}: {err}).")
+    if due:
+        here = Path(__file__).resolve()
+        short = tilde(here)  # quoted, ~ would not expand: a plain path when it needs no quotes, else the full one
+        said.append("Run: python3 " + (short if re.fullmatch(r"[\w@%+=:,./~-]+", short) else shlex.quote(str(here)))
+                    + " sync")
+    if said:
+        print(json.dumps({"systemMessage": "harness-sync: " + " ".join(said)}, ensure_ascii=False))
+    return 0
+
+
+def plural(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def hook_files():
+    """Where each agent here keeps its hooks."""
+    found = {}
+    if (HOME / ".claude").is_dir():
+        found["claude"] = HOME / ".claude" / "settings.json"
+    codex_home = Path(os.environ.get("CODEX_HOME") or HOME / ".codex")
+    if codex_home.is_dir():
+        found["codex"] = codex_home / "hooks.json"
+    return found
+
+
+def ours(handler):
+    return isinstance(handler, dict) and bool(re.search(r"harness_sync\.py\S*\s+check\b", str(handler.get("command") or "")))
+
+
+def hook(action):
+    """Add, remove or show this tool's one SessionStart entry; every other hook stays as it is.
+    An entry already there is changed in place, so the positions Codex trusts hooks by don't move."""
+    files = hook_files()
+    if not files:
+        raise Stop("there is neither ~/.claude nor a Codex home here")
+    want = {"type": "command", "command": "python3 " + shlex.quote(str(Path(__file__).resolve())) + " check",
+            "timeout": 10}
+    backup_dir = BACKUPS / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for agent, path in files.items():
+        real = Path(os.path.realpath(path))  # a settings file kept as a link to a dotfiles folder stays a link
+        try:
+            doc = json.loads(real.read_text()) if real.exists() else {}
+        except ValueError as err:
+            raise Stop(f"{tilde(path)} is not valid JSON ({err}); nothing was changed")
+        hooks = doc.get("hooks") if isinstance(doc, dict) else None
+        if not isinstance(doc, dict) or not isinstance(hooks, (dict, type(None))):
+            raise Stop(f"{tilde(path)} isn't shaped like a hooks file; nothing was changed")
+        hooks = hooks if hooks is not None else {}
+        entries = hooks.get("SessionStart") or []
+        found = [(e, h) for e in entries if isinstance(e, dict) for h in e.get("hooks") or [] if ours(h)]
+        if action == "status":
+            print(f"{agent}: " + ("installed" if found else "not installed") + f" ({tilde(path)})")
+            continue
+        if action == "install":
+            if len(found) == 1 and found[0][1] == want and found[0][0].get("matcher") == HOOK_MATCHER:
+                print(f"{agent}: already installed ({tilde(path)})")
+                continue
+            if found:
+                entry, handler = found[0]
+                handler.clear()
+                handler.update(want)
+                entry["matcher"] = HOOK_MATCHER
+                for e in entries:
+                    e["hooks"] = [h for h in e.get("hooks") or [] if h is handler or not ours(h)]
+            else:
+                entries.append({"matcher": HOOK_MATCHER, "hooks": [dict(want)]})
+        else:
+            if not found:
+                print(f"{agent}: not installed ({tilde(path)})")
+                continue
+            for e in entries:
+                e["hooks"] = [h for h in e.get("hooks") or [] if not ours(h)]
+        entries = [e for e in entries if not isinstance(e, dict) or e.get("hooks")]
+        if entries:
+            hooks["SessionStart"] = entries
+        else:
+            hooks.pop("SessionStart", None)
+        if hooks:
+            doc["hooks"] = hooks
+        else:
+            doc.pop("hooks", None)
+        if real.exists():
+            backup(real, backup_dir, f"hooks/{agent}-{real.name}")
+            (backup_dir / "hooks" / f"{agent}-{real.name}").chmod(0o600)
+        mode = real.stat().st_mode & 0o777 if real.exists() else 0o644
+        tmp = real.with_name(real.name + ".hs-tmp")
+        tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+        tmp.chmod(mode)
+        os.replace(tmp, real)
+        print(f"{agent}: {'installed' if action == 'install' else 'removed'} ({tilde(path)})")
+    if action == "install" and "codex" in files:
+        print("Codex runs a new hook only once it is trusted: in Codex, type /hooks and trust the harness-sync entry.")
     return 0
 
 
@@ -765,8 +1001,15 @@ def main(argv=None):
         cmd.add_argument("--keep-here", action="store_true",
                          help="with --join: where they differ, this computer's copy goes up instead")
     sub.add_parser("link", help="only fix links and prompt pointers here; no network")
+    sub.add_parser("check", help="SessionStart hook: a one-line reminder when a sync is due; silent otherwise")
+    cmd = sub.add_parser("hook", help="add, remove or show the SessionStart entry that runs check")
+    cmd.add_argument("action", choices=("install", "remove", "status"))
     args = parser.parse_args(argv)
+    if args.cmd == "check":
+        return check()
     try:
+        if args.cmd == "hook":
+            return hook(args.action)
         return run(args.cmd, getattr(args, "prune", False), getattr(args, "join", False),
                    getattr(args, "keep_here", False))
     except Stop as err:
